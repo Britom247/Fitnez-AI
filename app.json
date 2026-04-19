@@ -1,0 +1,41 @@
+{
+  "expo": {
+    "name": "Fitnez AI",
+    "slug": "fitnez-ai",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "scheme": "fitnezai",
+    "splash": {
+      "image": "./assets/splash.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#0B1220"
+    },
+    "assetBundlePatterns": [
+      "**/*"
+    ],
+    "plugins": [
+      "expo-video"
+    ],
+    "ios": {
+      "bundleIdentifier": "com.anonymous.fitnezai",
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSHealthShareUsageDescription": "Fitnez AI reads your steps, heart rate, calories, and distance to personalize your training and progress insights.",
+        "NSHealthUpdateUsageDescription": "Fitnez AI writes workout-related health updates when available.",
+        "ITSAppUsesNonExemptEncryption": false
+      },
+      "entitlements": {
+        "com.apple.developer.healthkit": true
+      }
+    },
+    "android": {
+      "package": "com.anonymous.fitnezai",
+      "permissions": [
+        "android.permission.ACTIVITY_RECOGNITION",
+        "android.permission.BODY_SENSORS",
+        "android.permission.INTERNET"
+      ]
+    }
+  }
+}
