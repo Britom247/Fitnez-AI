@@ -7,8 +7,10 @@ function nutritionKey(userId: string, dateKey: string): string {
 
 export function todayDateKey(now = new Date()): string {
   const d = new Date(now);
-  d.setHours(0, 0, 0, 0);
-  return d.toISOString().slice(0, 10);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
 }
 
 export async function getDailyNutritionLog(userId: string, dateKey = todayDateKey()): Promise<DailyNutritionLog> {

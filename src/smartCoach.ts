@@ -15,6 +15,8 @@ export interface Badge {
   title: string;
   unlocked: boolean;
   progressText: string;
+  progressPercent: number;
+  unlockedAt?: string;
 }
 
 function parseDaysPerWeek(schedule: UserProfile["schedule"]): number {
@@ -133,32 +135,131 @@ export function getMotivationBadges(profile: UserProfile, history: WorkoutSessio
   const last7 = history.filter(
     (s) => new Date(s.completedAt).getTime() >= Date.now() - 7 * 24 * 60 * 60 * 1000
   ).length;
+  const last30 = history.filter(
+    (s) => new Date(s.completedAt).getTime() >= Date.now() - 30 * 24 * 60 * 60 * 1000
+  ).length;
+  const totalWorkouts = history.length;
   const totalVolume = history.reduce((sum, s) => sum + s.totalVolume, 0);
+
+  const progress = (current: number, target: number) => {
+    const safeCurrent = Math.max(0, current);
+    const safeTarget = Math.max(1, target);
+    const percent = Math.min(100, Math.round((safeCurrent / safeTarget) * 100));
+    return { value: Math.min(safeCurrent, safeTarget), percent };
+  };
 
   return [
     {
       id: "streak_3",
       title: "3-Day Streak",
       unlocked: currentStreak >= 3,
-      progressText: `${Math.min(currentStreak, 3)}/3 days`
+      progressText: `${progress(currentStreak, 3).value}/3 days`,
+      progressPercent: progress(currentStreak, 3).percent
+    },
+    {
+      id: "streak_7",
+      title: "7-Day Streak",
+      unlocked: currentStreak >= 7,
+      progressText: `${progress(currentStreak, 7).value}/7 days`,
+      progressPercent: progress(currentStreak, 7).percent
+    },
+    {
+      id: "streak_14",
+      title: "14-Day Streak",
+      unlocked: currentStreak >= 14,
+      progressText: `${progress(currentStreak, 14).value}/14 days`,
+      progressPercent: progress(currentStreak, 14).percent
+    },
+    {
+      id: "streak_30",
+      title: "30-Day Streak",
+      unlocked: currentStreak >= 30,
+      progressText: `${progress(currentStreak, 30).value}/30 days`,
+      progressPercent: progress(currentStreak, 30).percent
     },
     {
       id: "weekly_goal",
       title: "Weekly Goal",
       unlocked: last7 >= targetDays,
-      progressText: `${Math.min(last7, targetDays)}/${targetDays} sessions`
+      progressText: `${progress(last7, targetDays).value}/${targetDays} sessions`,
+      progressPercent: progress(last7, targetDays).percent
+    },
+    {
+      id: "weekly_overdrive",
+      title: "Weekly Overdrive",
+      unlocked: last7 >= targetDays + 2,
+      progressText: `${progress(last7, targetDays + 2).value}/${targetDays + 2} sessions`,
+      progressPercent: progress(last7, targetDays + 2).percent
     },
     {
       id: "volume_50k",
       title: "50k Volume Club",
       unlocked: totalVolume >= 50000,
-      progressText: `${Math.round(totalVolume)}/50000 kg`
+      progressText: `${Math.round(progress(totalVolume, 50000).value)}/50000 kg`,
+      progressPercent: progress(totalVolume, 50000).percent
+    },
+    {
+      id: "volume_100k",
+      title: "100k Volume Club",
+      unlocked: totalVolume >= 100000,
+      progressText: `${Math.round(progress(totalVolume, 100000).value)}/100000 kg`,
+      progressPercent: progress(totalVolume, 100000).percent
+    },
+    {
+      id: "volume_250k",
+      title: "250k Volume Elite",
+      unlocked: totalVolume >= 250000,
+      progressText: `${Math.round(progress(totalVolume, 250000).value)}/250000 kg`,
+      progressPercent: progress(totalVolume, 250000).percent
     },
     {
       id: "consistency_10",
       title: "10 Workouts",
-      unlocked: history.length >= 10,
-      progressText: `${Math.min(history.length, 10)}/10 workouts`
+      unlocked: totalWorkouts >= 10,
+      progressText: `${progress(totalWorkouts, 10).value}/10 workouts`,
+      progressPercent: progress(totalWorkouts, 10).percent
+    },
+    {
+      id: "consistency_25",
+      title: "25 Workouts",
+      unlocked: totalWorkouts >= 25,
+      progressText: `${progress(totalWorkouts, 25).value}/25 workouts`,
+      progressPercent: progress(totalWorkouts, 25).percent
+    },
+    {
+      id: "consistency_50",
+      title: "50 Workouts",
+      unlocked: totalWorkouts >= 50,
+      progressText: `${progress(totalWorkouts, 50).value}/50 workouts`,
+      progressPercent: progress(totalWorkouts, 50).percent
+    },
+    {
+      id: "consistency_100",
+      title: "100 Workouts",
+      unlocked: totalWorkouts >= 100,
+      progressText: `${progress(totalWorkouts, 100).value}/100 workouts`,
+      progressPercent: progress(totalWorkouts, 100).percent
+    },
+    {
+      id: "month_8",
+      title: "8 Sessions / 30 Days",
+      unlocked: last30 >= 8,
+      progressText: `${progress(last30, 8).value}/8 sessions`,
+      progressPercent: progress(last30, 8).percent
+    },
+    {
+      id: "month_16",
+      title: "16 Sessions / 30 Days",
+      unlocked: last30 >= 16,
+      progressText: `${progress(last30, 16).value}/16 sessions`,
+      progressPercent: progress(last30, 16).percent
+    },
+    {
+      id: "month_24",
+      title: "24 Sessions / 30 Days",
+      unlocked: last30 >= 24,
+      progressText: `${progress(last30, 24).value}/24 sessions`,
+      progressPercent: progress(last30, 24).percent
     }
   ];
 }

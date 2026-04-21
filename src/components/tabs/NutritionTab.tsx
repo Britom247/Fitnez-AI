@@ -1,9 +1,34 @@
 import React from "react";
-import { Text, TextInput, TouchableOpacity, View } from "react-native";
+import { ActivityIndicator, Text, TextInput, TouchableOpacity, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { MetricPill } from "../ui";
+import { DailyNutritionLog, MealType, NutritionTargets, UserProfile } from "../../types";
 
-export function NutritionTab(props: any) {
+type MealDraft = { description: string; calories: string; protein: string; carbs: string; fat: string };
+type NutritionTabProps = {
+  styles: any;
+  nutritionTips: string[];
+  nutritionTargets: NutritionTargets;
+  nutritionMessage: string;
+  isLoadingNutrition: boolean;
+  isNutritionAIThinking: boolean;
+  mealTypes: MealType[];
+  mealDrafts: Record<MealType, MealDraft>;
+  mealActionState: Record<MealType, { isSaving: boolean; isDeleting: boolean }>;
+  updateMealDraft: (mealType: MealType, field: keyof MealDraft, value: string) => void;
+  colors: { muted: string };
+  saveMealLog: (mealType: MealType) => void;
+  deleteMealLog: (mealType: MealType) => void;
+  nutritionTotals: { calories: number; protein: number; carbs: number; fat: number };
+  handleRefreshNutritionTips: () => void;
+  dailyNutritionLog: DailyNutritionLog;
+  displayedWeight: number | null;
+  profile: UserProfile;
+  formatOneDecimal: (value: number) => string;
+  formatHeight: (profile: UserProfile) => string;
+};
+
+export function NutritionTab(props: NutritionTabProps) {
   const {
     styles,
     nutritionTips,
@@ -13,9 +38,11 @@ export function NutritionTab(props: any) {
     isNutritionAIThinking,
     mealTypes,
     mealDrafts,
+    mealActionState,
     updateMealDraft,
     colors,
     saveMealLog,
+    deleteMealLog,
     nutritionTotals,
     handleRefreshNutritionTips,
     dailyNutritionLog,
@@ -43,7 +70,7 @@ export function NutritionTab(props: any) {
                         Today's Nutrition Guidance
                       </Text>
                     </View>
-                    {nutritionTips.map((tip: any, index: number) => (
+                    {nutritionTips.map((tip, index: number) => (
                       <View key={`nutrition_tip_${index}`} style={styles.dailyWorkoutRow}>
                         <Text style={styles.dailyWorkoutMeta}>{tip}</Text>
                       </View>
@@ -114,7 +141,7 @@ export function NutritionTab(props: any) {
                       </View>
                       <Text style={[styles.workoutSectionHeading, styles.lightPanelHeadingText]}>Meal Logging</Text>
                     </View>
-                    {mealTypes.map((mealType: any) => (
+                    {mealTypes.map((mealType) => (
                       <View key={mealType} style={styles.mealSection}>
                         <Text style={[styles.label, styles.lightPanelLabelText]}>{mealType}</Text>
                         <TextInput
@@ -172,12 +199,33 @@ export function NutritionTab(props: any) {
                             />
                           </View>
                         </View>
-                        <TouchableOpacity style={styles.secondaryBtn} onPress={() => void saveMealLog(mealType)}>
-                          <Text style={styles.secondaryBtnText}>Save {mealType}</Text>
+                        <TouchableOpacity
+                          style={[styles.secondaryBtn, (mealActionState[mealType].isSaving || mealActionState[mealType].isDeleting) && styles.disabledBtn]}
+                          disabled={mealActionState[mealType].isSaving || mealActionState[mealType].isDeleting}
+                          onPress={() => void saveMealLog(mealType)}
+                        >
+                          {mealActionState[mealType].isSaving ? (
+                            <ActivityIndicator size="small" color={colors.muted} />
+                          ) : (
+                            <Text style={styles.secondaryBtnText}>Save {mealType}</Text>
+                          )}
                         </TouchableOpacity>
+                        {dailyNutritionLog.meals.some((meal) => meal.mealType === mealType) ? (
+                          <TouchableOpacity
+                            style={[styles.secondaryBtn, (mealActionState[mealType].isSaving || mealActionState[mealType].isDeleting) && styles.disabledBtn]}
+                            disabled={mealActionState[mealType].isSaving || mealActionState[mealType].isDeleting}
+                            onPress={() => void deleteMealLog(mealType)}
+                          >
+                            {mealActionState[mealType].isDeleting ? (
+                              <ActivityIndicator size="small" color={colors.muted} />
+                            ) : (
+                              <Text style={styles.secondaryBtnText}>Delete {mealType}</Text>
+                            )}
+                          </TouchableOpacity>
+                        ) : null}
                         {dailyNutritionLog.meals
-                          .filter((meal: any) => meal.mealType === mealType)
-                          .map((meal: any) => (
+                          .filter((meal) => meal.mealType === mealType)
+                          .map((meal) => (
                             <View key={meal.id} style={styles.dailyWorkoutRow}>
                               <Text style={styles.dailyWorkoutName}>{meal.description}</Text>
                               <Text style={styles.dailyWorkoutMeta}>

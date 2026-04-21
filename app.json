@@ -36,6 +36,11 @@
         "android.permission.BODY_SENSORS",
         "android.permission.INTERNET"
       ]
+    },
+    "extra": {
+      "eas": {
+        "projectId": "1fa634db-85a7-470f-b753-786f9faf6a4a"
+      }
     }
   }
 }

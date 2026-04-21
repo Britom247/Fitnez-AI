@@ -71,7 +71,47 @@ export async function upsertNutritionMealRemote(userId: string, dateKey: string,
 }
 
 export async function syncDailyNutritionLogRemote(userId: string, log: DailyNutritionLog): Promise<void> {
-  for (const meal of log.meals) {
-    await upsertNutritionMealRemote(userId, log.dateKey, meal);
+  const payload = log.meals.map((meal) => ({
+    user_id: userId,
+    date_key: log.dateKey,
+    meal_type: meal.mealType,
+    description: meal.description,
+    calories: meal.calories,
+    protein: meal.protein,
+    carbs: meal.carbs,
+    fat: meal.fat,
+    logged_at: meal.loggedAt
+  }));
+
+  if (payload.length > 0) {
+    const { error } = await supabase.from("nutrition_meals").upsert(payload, {
+      onConflict: "user_id,date_key,meal_type"
+    });
+
+    if (error) {
+      throw new Error(error.message || "Could not sync meal logs.");
+    }
+  }
+
+  const keptMealTypes = payload.map((row) => row.meal_type);
+  const deleteQuery = supabase.from("nutrition_meals").delete().eq("user_id", userId).eq("date_key", log.dateKey);
+  const { error: deleteError } =
+    keptMealTypes.length > 0 ? await deleteQuery.not("meal_type", "in", `(${keptMealTypes.map((m) => `"${m}"`).join(",")})`) : await deleteQuery;
+
+  if (deleteError) {
+    throw new Error(deleteError.message || "Could not remove stale meal logs.");
+  }
+}
+
+export async function deleteNutritionMealRemote(userId: string, dateKey: string, mealType: MealType): Promise<void> {
+  const { error } = await supabase
+    .from("nutrition_meals")
+    .delete()
+    .eq("user_id", userId)
+    .eq("date_key", dateKey)
+    .eq("meal_type", mealType);
+
+  if (error) {
+    throw new Error(error.message || "Could not delete meal log.");
   }
 }

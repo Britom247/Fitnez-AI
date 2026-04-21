@@ -182,6 +182,25 @@ export interface CommunityFriend {
   weeklyWorkouts: number;
 }
 
+export interface CommunityUserSearchResult {
+  userId: string;
+  fullName: string;
+  email: string;
+}
+
+export interface CommunityFriendRequest {
+  id: string;
+  requesterId: string;
+  requesterName: string;
+  requesterEmail: string;
+  recipientId: string;
+  recipientName: string;
+  recipientEmail: string;
+  status: "pending" | "accepted" | "rejected";
+  createdAt: string;
+  respondedAt?: string;
+}
+
 export interface CommunityComment {
   id: string;
   userId: string;

@@ -1,57 +1,56 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  ActivityIndicator,
-  Animated,
-  Dimensions,
-  Easing,
-  Image,
-  Linking,
-  Modal,
-  Platform,
-  Pressable,
-  ScrollView,
-  StatusBar,
-  StyleSheet,
-  Text,
-  TextInput,
-  TouchableOpacity,
-  useColorScheme,
-  Vibration,
-  View
-} from "react-native";
+import { ActivityIndicator, Animated, Dimensions, Easing, Linking, Modal, Platform, ScrollView, StatusBar, StyleSheet, Text, TextInput, TouchableOpacity, useColorScheme, Vibration, View } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Ionicons } from "@expo/vector-icons";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Chip, ChipOption, EmbeddedVideo, MemoChipGroup, MetricPill } from "./src/components/ui";
 import { CommunityTab } from "./src/components/tabs/CommunityTab";
+import { AuthScreen } from "./src/components/screens/AuthScreen";
+import { LandingScreen } from "./src/components/screens/LandingScreen";
+import { WorkoutPlayerScreen } from "./src/components/screens/WorkoutPlayerScreen";
 import { HomeTab } from "./src/components/tabs/HomeTab";
 import { NutritionTab } from "./src/components/tabs/NutritionTab";
 import { ProfileTab } from "./src/components/tabs/ProfileTab";
 import { WorkoutTab } from "./src/components/tabs/WorkoutTab";
 import { clearSession, restoreSession, saveUserProfile, signIn, signInWithGoogle, signUp } from "./src/authService";
 import { fetchAIChatReply, fetchAIInsights } from "./src/aiCoachClient";
+import { RemoteBadgeState, syncUserBadgesRemote } from "./src/badgeService";
 import {
-  addFriend,
   addPostComment,
   buildLeaderboard,
+  cancelOutgoingFriendRequest,
   createTextPost,
+  fetchWeeklyLeaderboard,
   getCommunityState,
   incrementChallengeProgress,
+  removeFriendConnection,
+  respondToFriendRequest,
+  searchCommunityUserByEmail,
+  sendFriendRequest,
   shareWorkoutPost,
   togglePostLike
 } from "./src/communityService";
 import { exerciseDatabase } from "./src/exerciseDatabase";
 import { calculateNutritionTargets, calculateNutritionTotals, getLocalNutritionCoachTips } from "./src/nutritionCoach";
 import {
+  deleteNutritionMealRemote,
   fetchDailyNutritionLogRemote,
   syncDailyNutritionLogRemote
 } from "./src/nutritionService";
 import { getDailyNutritionLog, saveDailyNutritionLog, todayDateKey } from "./src/nutritionStorage";
 import { saveDailyHealthSummary } from "./src/healthService";
 import { fetchFromAppleHealth, fetchFromGoogleFit } from "./src/healthSyncService";
-import { requestHealthKitPermissions, revokeHealthKitAccess } from "./src/integrations/appleHealthClient";
-import { connectGoogleFit, revokeGoogleFitAccess } from "./src/integrations/googleFitClient";
-import { isSupabaseConfigured } from "./src/supabase";
+import {
+  isHealthKitAuthorized,
+  requestHealthKitPermissions,
+  revokeHealthKitAccess
+} from "./src/integrations/appleHealthClient";
+import {
+  connectGoogleFit,
+  isGoogleFitAuthenticated,
+  revokeGoogleFitAccess
+} from "./src/integrations/googleFitClient";
+import { isSupabaseConfigured, supabase } from "./src/supabase";
 import {
   AdaptiveAdjustment,
   Badge,
@@ -77,7 +76,9 @@ import {
   CommunityChallenge,
   CommunityChallengeProgress,
   CommunityFriend,
+  CommunityFriendRequest,
   CommunityPost,
+  CommunityUserSearchResult,
   DailyNutritionLog,
   EquipmentAvailable,
   ExerciseLog,
@@ -107,6 +108,7 @@ type SkippedState = Record<string, boolean>;
 type ChatMessage = { role: "user" | "coach"; text: string };
 type MealDraft = { description: string; calories: string; protein: string; carbs: string; fat: string };
 type MealDraftState = Record<MealType, MealDraft>;
+type MealActionState = Record<MealType, { isSaving: boolean; isDeleting: boolean }>;
 type CommentDraftState = Record<string, string>;
 type ThemePreference = "light" | "dark" | "system";
 type IntegrationSettings = {
@@ -118,6 +120,10 @@ type IntegrationSettings = {
   todaySteps: number;
   currentHeartRate: number;
   lastSyncedAt: string | null;
+};
+type IntegrationAvailability = {
+  googleFitAvailable: boolean;
+  appleHealthAvailable: boolean;
 };
 
 const goals: TrainingGoal[] = ["Fat Loss", "Muscle Gain", "Strength", "General Fitness"];
@@ -358,6 +364,15 @@ function emptyMealDrafts(): MealDraftState {
   };
 }
 
+function defaultMealActionState(): MealActionState {
+  return {
+    Breakfast: { isSaving: false, isDeleting: false },
+    Lunch: { isSaving: false, isDeleting: false },
+    Dinner: { isSaving: false, isDeleting: false },
+    Snacks: { isSaving: false, isDeleting: false }
+  };
+}
+
 function parsePositiveNumber(value: string): number {
   const parsed = parseFloat(value.trim());
   return Number.isNaN(parsed) || parsed < 0 ? 0 : parsed;
@@ -368,7 +383,7 @@ function mealEntryId(mealType: MealType): string {
 }
 
 export default function App() {
-  const [themePreference, setThemePreference] = useState<ThemePreference>("light");
+  const [themePreference, setThemePreference] = useState<ThemePreference>("system");
   const systemColorScheme = useColorScheme();
   const [isBootstrapping, setIsBootstrapping] = useState(true);
   const [showLaunchSplash, setShowLaunchSplash] = useState(true);
@@ -385,6 +400,11 @@ export default function App() {
   const [integrationSettings, setIntegrationSettings] = useState<IntegrationSettings>(defaultIntegrationSettings());
   const [isSyncingIntegrations, setIsSyncingIntegrations] = useState(false);
   const [integrationMessage, setIntegrationMessage] = useState("");
+  const [integrationBannerMessage, setIntegrationBannerMessage] = useState("");
+  const [integrationAvailability, setIntegrationAvailability] = useState<IntegrationAvailability>({
+    googleFitAvailable: Platform.OS === "android",
+    appleHealthAvailable: Platform.OS === "ios"
+  });
 
   const [workoutHistory, setWorkoutHistory] = useState<WorkoutSession[]>([]);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
@@ -422,6 +442,7 @@ export default function App() {
     meals: []
   });
   const [mealDrafts, setMealDrafts] = useState<MealDraftState>(emptyMealDrafts());
+  const [mealActionState, setMealActionState] = useState<MealActionState>(defaultMealActionState());
   const [nutritionMessage, setNutritionMessage] = useState("");
   const [isLoadingNutrition, setIsLoadingNutrition] = useState(false);
   const [isNutritionAIThinking, setIsNutritionAIThinking] = useState(false);
@@ -429,14 +450,22 @@ export default function App() {
   const [isOfflineMode, setIsOfflineMode] = useState(false);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [aiRefreshTick, setAiRefreshTick] = useState(0);
+  const [remoteBadgeState, setRemoteBadgeState] = useState<RemoteBadgeState>({});
   const [friends, setFriends] = useState<CommunityFriend[]>([]);
   const [communityPosts, setCommunityPosts] = useState<CommunityPost[]>([]);
   const [communityChallenges, setCommunityChallenges] = useState<CommunityChallenge[]>([]);
   const [challengeProgress, setChallengeProgress] = useState<CommunityChallengeProgress[]>([]);
+  const [incomingFriendRequests, setIncomingFriendRequests] = useState<CommunityFriendRequest[]>([]);
+  const [outgoingFriendRequests, setOutgoingFriendRequests] = useState<CommunityFriendRequest[]>([]);
+  const [weeklyLeaderboard, setWeeklyLeaderboard] = useState<{
+    userId: string;
+    userName: string;
+    workoutsThisWeek: number;
+  }[]>([]);
+  const [friendSearchEmailInput, setFriendSearchEmailInput] = useState("");
+  const [friendSearchResult, setFriendSearchResult] = useState<CommunityUserSearchResult | null>(null);
   const [isLoadingCommunity, setIsLoadingCommunity] = useState(false);
   const [communityMessage, setCommunityMessage] = useState("");
-  const [friendNameInput, setFriendNameInput] = useState("");
-  const [friendEmailInput, setFriendEmailInput] = useState("");
   const [postInput, setPostInput] = useState("");
   const [commentDrafts, setCommentDrafts] = useState<CommentDraftState>({});
   const resolvedTheme: Exclude<ThemePreference, "system"> =
@@ -449,6 +478,7 @@ export default function App() {
   const landingBadgeScale = useRef(new Animated.Value(0.9)).current;
   const landingOrbShift = useRef(new Animated.Value(0)).current;
   const landingCtaScale = useRef(new Animated.Value(1)).current;
+  const communityRealtimeRefreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const weeklyPlan: WeeklyWorkoutPlan = useMemo(
     () => generateWeeklyPlan(profile, workoutHistory),
@@ -551,9 +581,41 @@ export default function App() {
     () => getSmartRecommendations(profile, workoutHistory, weeklyPlan),
     [profile, workoutHistory, weeklyPlan]
   );
-  const badges: Badge[] = useMemo(
+  const computedBadges: Badge[] = useMemo(
     () => getMotivationBadges(profile, workoutHistory, progress.currentStreak),
     [profile, workoutHistory, progress.currentStreak]
+  );
+  const badges: Badge[] = useMemo(
+    () =>
+      computedBadges.map((badge) => {
+        const remote = remoteBadgeState[badge.id];
+        return {
+          ...badge,
+          title: remote?.title || badge.title,
+          unlocked: Boolean(remote?.unlocked) || badge.unlocked,
+          progressText: badge.progressText,
+          progressPercent: badge.progressPercent,
+          unlockedAt: remote?.unlockedAt
+        };
+      }),
+    [computedBadges, remoteBadgeState]
+  );
+  const badgeHighlights: Badge[] = useMemo(
+    () =>
+      [...badges]
+        .sort((a, b) => {
+          if (b.progressPercent !== a.progressPercent) {
+            return b.progressPercent - a.progressPercent;
+          }
+          const aUnlock = a.unlockedAt ? new Date(a.unlockedAt).getTime() : 0;
+          const bUnlock = b.unlockedAt ? new Date(b.unlockedAt).getTime() : 0;
+          if (bUnlock !== aUnlock) {
+            return bUnlock - aUnlock;
+          }
+          return a.title.localeCompare(b.title);
+        })
+        .slice(0, 4),
+    [badges]
   );
   const adaptive = aiAdaptive ?? fallbackAdaptive;
   const recommendations = aiRecommendations ?? fallbackRecommendations;
@@ -564,21 +626,34 @@ export default function App() {
     [profile.goal, nutritionTargets, nutritionTotals]
   );
   const nutritionTips = aiNutritionTips.length > 0 ? aiNutritionTips : localNutritionTips;
-  const communityLeaderboard = useMemo(
+  const fallbackCommunityLeaderboard = useMemo(
     () =>
       buildLeaderboard(
         currentUser?.id ?? "guest_user",
         profile.fullName.trim() || "You",
         {
           friends,
+          incomingFriendRequests,
+          outgoingFriendRequests,
           posts: communityPosts,
           challenges: communityChallenges,
           challengeProgress
         },
         workoutHistory
       ),
-    [challengeProgress, communityChallenges, communityPosts, currentUser?.id, friends, profile.fullName, workoutHistory]
+    [
+      challengeProgress,
+      communityChallenges,
+      communityPosts,
+      currentUser?.id,
+      friends,
+      incomingFriendRequests,
+      outgoingFriendRequests,
+      profile.fullName,
+      workoutHistory
+    ]
   );
+  const communityLeaderboard = weeklyLeaderboard.length > 0 ? weeklyLeaderboard : fallbackCommunityLeaderboard;
 
   useEffect(() => {
     async function loadThemePreference() {
@@ -629,16 +704,39 @@ export default function App() {
         setIsSyncingIntegrations(false);
         return;
       }
+      const [googleAuth, appleAuth] = await Promise.all([
+        isGoogleFitAuthenticated().catch(() => false),
+        isHealthKitAuthorized().catch(() => false)
+      ]);
+      setIntegrationAvailability({
+        googleFitAvailable: Platform.OS === "android",
+        appleHealthAvailable: Platform.OS === "ios"
+      });
       const raw = await AsyncStorage.getItem(`${INTEGRATIONS_KEY_PREFIX}${currentUser.id}`);
       if (!raw) {
-        setIntegrationSettings(defaultIntegrationSettings());
+        setIntegrationSettings((prev) => ({
+          ...defaultIntegrationSettings(),
+          smartwatchConnected: prev.smartwatchConnected,
+          googleFitConnected: googleAuth,
+          appleHealthConnected: appleAuth
+        }));
         return;
       }
       try {
         const parsed = JSON.parse(raw) as Partial<IntegrationSettings>;
-        setIntegrationSettings({ ...defaultIntegrationSettings(), ...parsed });
+        setIntegrationSettings({
+          ...defaultIntegrationSettings(),
+          ...parsed,
+          googleFitConnected: googleAuth,
+          appleHealthConnected: appleAuth
+        });
       } catch {
-        setIntegrationSettings(defaultIntegrationSettings());
+        setIntegrationSettings((prev) => ({
+          ...defaultIntegrationSettings(),
+          smartwatchConnected: prev.smartwatchConnected,
+          googleFitConnected: googleAuth,
+          appleHealthConnected: appleAuth
+        }));
       }
     }
     void loadIntegrations();
@@ -848,6 +946,10 @@ export default function App() {
     async function loadCommunity() {
       if (!currentUser?.id) {
         setFriends([]);
+        setIncomingFriendRequests([]);
+        setOutgoingFriendRequests([]);
+        setWeeklyLeaderboard([]);
+        setFriendSearchResult(null);
         setCommunityPosts([]);
         setCommunityChallenges([]);
         setChallengeProgress([]);
@@ -855,15 +957,93 @@ export default function App() {
         return;
       }
       setIsLoadingCommunity(true);
-      const state = await getCommunityState(currentUser.id);
-      setFriends(state.friends);
-      setCommunityPosts(state.posts);
-      setCommunityChallenges(state.challenges);
-      setChallengeProgress(state.challengeProgress);
+      try {
+        const [state, leaderboard] = await Promise.all([
+          getCommunityState(currentUser.id),
+          fetchWeeklyLeaderboard(currentUser.id)
+        ]);
+        setFriends(state.friends);
+        setIncomingFriendRequests(state.incomingFriendRequests);
+        setOutgoingFriendRequests(state.outgoingFriendRequests);
+        setCommunityPosts(state.posts);
+        setCommunityChallenges(state.challenges);
+        setChallengeProgress(state.challengeProgress);
+        setWeeklyLeaderboard(leaderboard);
+      } catch {
+        const state = await getCommunityState(currentUser.id);
+        setFriends(state.friends);
+        setIncomingFriendRequests(state.incomingFriendRequests);
+        setOutgoingFriendRequests(state.outgoingFriendRequests);
+        setCommunityPosts(state.posts);
+        setCommunityChallenges(state.challenges);
+        setChallengeProgress(state.challengeProgress);
+        setWeeklyLeaderboard([]);
+      }
       setIsLoadingCommunity(false);
     }
 
     void loadCommunity();
+  }, [currentUser?.id]);
+
+  useEffect(() => {
+    if (!currentUser?.id || !isSupabaseConfigured) {
+      setRemoteBadgeState({});
+      return;
+    }
+    const userId = currentUser.id;
+    let cancelled = false;
+    async function syncBadges() {
+      try {
+        const state = await syncUserBadgesRemote(userId, computedBadges);
+        if (!cancelled) {
+          setRemoteBadgeState(state);
+        }
+      } catch {
+        if (!cancelled) {
+          setRemoteBadgeState({});
+        }
+      }
+    }
+    void syncBadges();
+    return () => {
+      cancelled = true;
+    };
+  }, [computedBadges, currentUser?.id]);
+
+  useEffect(() => {
+    if (!currentUser?.id || !isSupabaseConfigured) {
+      return;
+    }
+
+    const queueCommunityRefresh = () => {
+      if (communityRealtimeRefreshTimer.current) {
+        clearTimeout(communityRealtimeRefreshTimer.current);
+      }
+      communityRealtimeRefreshTimer.current = setTimeout(() => {
+        if (currentUser?.id) {
+          void refreshCommunityState(currentUser.id);
+        }
+      }, 450);
+    };
+
+    const channel = supabase
+      .channel(`community_live_${currentUser.id}`)
+      .on("postgres_changes", { event: "*", schema: "public", table: "community_posts" }, queueCommunityRefresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "community_post_likes" }, queueCommunityRefresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "community_post_comments" }, queueCommunityRefresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "community_friends" }, queueCommunityRefresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "community_friend_requests" }, queueCommunityRefresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "community_challenge_progress" }, queueCommunityRefresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "community_challenge_logs" }, queueCommunityRefresh)
+      .subscribe();
+
+    return () => {
+      if (communityRealtimeRefreshTimer.current) {
+        clearTimeout(communityRealtimeRefreshTimer.current);
+        communityRealtimeRefreshTimer.current = null;
+      }
+      void supabase.removeChannel(channel);
+    };
   }, [currentUser?.id]);
 
   useEffect(() => {
@@ -938,7 +1118,9 @@ export default function App() {
       setIsOfflineMode(false);
       setAiRefreshTick((prev) => prev + 1);
       return true;
-    } catch {
+    } catch (error) {
+      console.warn("[Nutrition Sync] Background sync failed", error);
+      setNutritionMessage("Nutrition sync is offline right now. Your entries are saved locally and will retry.");
       setIsOfflineMode(true);
       return false;
     }
@@ -967,6 +1149,18 @@ export default function App() {
       clearInterval(timer);
     };
   }, [currentUser?.id, dailyNutritionLog]);
+
+  useEffect(() => {
+    if (!integrationMessage) {
+      setIntegrationBannerMessage("");
+      return;
+    }
+    setIntegrationBannerMessage(integrationMessage);
+    const timer = setTimeout(() => {
+      setIntegrationBannerMessage("");
+    }, 5000);
+    return () => clearTimeout(timer);
+  }, [integrationMessage]);
 
   const canAuthSubmit = email.trim().length > 3 && password.trim().length >= 6;
   const canCompleteOnboarding =
@@ -1100,6 +1294,19 @@ export default function App() {
       | "heartRateTrackingEnabled"
   ) {
     setIntegrationSettings((prev) => {
+      if (field === "smartwatchConnected" && !prev.smartwatchConnected) {
+        const providerConnected =
+          (Platform.OS === "android" && prev.googleFitConnected) ||
+          (Platform.OS === "ios" && prev.appleHealthConnected);
+        if (!providerConnected) {
+          setIntegrationMessage(
+            Platform.OS === "android"
+              ? "Connect Google Fit first, then connect your watch."
+              : "Connect Apple Health first, then connect your watch."
+          );
+          return prev;
+        }
+      }
       const next = { ...prev, [field]: !prev[field] };
       if (field === "smartwatchConnected" && !next.smartwatchConnected) {
         next.stepTrackingEnabled = false;
@@ -1110,6 +1317,10 @@ export default function App() {
   }
 
   async function handleToggleGoogleFitIntegration() {
+    if (Platform.OS !== "android") {
+      setIntegrationMessage("Google Fit is available on Android only.");
+      return;
+    }
     if (integrationSettings.googleFitConnected) {
       await revokeGoogleFitAccess();
       setIntegrationSettings((prev) => ({ ...prev, googleFitConnected: false }));
@@ -1121,7 +1332,12 @@ export default function App() {
       setIntegrationMessage(result.error ?? "Could not connect Google Fit.");
       return;
     }
-    setIntegrationSettings((prev) => ({ ...prev, googleFitConnected: true }));
+    const verified = await isGoogleFitAuthenticated().catch(() => false);
+    setIntegrationSettings((prev) => ({ ...prev, googleFitConnected: verified }));
+    if (!verified) {
+      setIntegrationMessage("Google Fit connection could not be verified in this runtime.");
+      return;
+    }
     setIntegrationMessage("Google Fit connected.");
   }
 
@@ -1141,7 +1357,12 @@ export default function App() {
       setIntegrationMessage("Could not connect Apple Health. Ensure permissions are granted.");
       return;
     }
-    setIntegrationSettings((prev) => ({ ...prev, appleHealthConnected: true }));
+    const verified = await isHealthKitAuthorized().catch(() => false);
+    setIntegrationSettings((prev) => ({ ...prev, appleHealthConnected: verified }));
+    if (!verified) {
+      setIntegrationMessage("Apple Health connection could not be verified in this runtime.");
+      return;
+    }
     setIntegrationMessage("Apple Health connected.");
   }
 
@@ -1153,6 +1374,10 @@ export default function App() {
     setIsSyncingIntegrations(true);
     setIntegrationMessage("");
     try {
+      if (!integrationSettings.stepTrackingEnabled && !integrationSettings.heartRateTrackingEnabled) {
+        setIntegrationMessage("Enable Step Tracking or Heart Rate before syncing.");
+        return;
+      }
       const dateKey = todayDateKey();
       let summary = null as Awaited<ReturnType<typeof fetchFromGoogleFit>> | null;
 
@@ -1164,7 +1389,7 @@ export default function App() {
       }
 
       if (!summary) {
-        setIntegrationMessage("No health data available. Connect Google Fit/Apple Health and grant permissions.");
+        setIntegrationMessage("No health data returned. Confirm device permissions and provider connection.");
         return;
       }
 
@@ -1420,45 +1645,97 @@ export default function App() {
       return;
     }
 
-    const entry: MealLogEntry = {
-      id: mealEntryId(mealType),
-      mealType,
-      description: draft.description.trim(),
-      calories: parsePositiveNumber(draft.calories),
-      protein: parsePositiveNumber(draft.protein),
-      carbs: parsePositiveNumber(draft.carbs),
-      fat: parsePositiveNumber(draft.fat),
-      loggedAt: new Date().toISOString()
-    };
-
-    const nextMeals = [...dailyNutritionLog.meals.filter((meal) => meal.mealType !== mealType), entry].sort(
-      (a, b) => mealTypes.indexOf(a.mealType) - mealTypes.indexOf(b.mealType)
-    );
-    const nextLog: DailyNutritionLog = {
-      dateKey: dailyNutritionLog.dateKey,
-      meals: nextMeals
-    };
-    await saveDailyNutritionLog(currentUser.id, nextLog);
-    setDailyNutritionLog(nextLog);
-    setMealDrafts((prev) => ({
+    setMealActionState((prev) => ({
       ...prev,
-      [mealType]: {
-        description: "",
-        calories: "",
-        protein: "",
-        carbs: "",
-        fat: ""
-      }
+      [mealType]: { ...prev[mealType], isSaving: true }
     }));
-    if (!isSupabaseConfigured) {
-      setNutritionMessage(`${mealType} logged locally. Connect Supabase to enable sync.`);
-    } else {
+    try {
+      const entry: MealLogEntry = {
+        id: mealEntryId(mealType),
+        mealType,
+        description: draft.description.trim(),
+        calories: parsePositiveNumber(draft.calories),
+        protein: parsePositiveNumber(draft.protein),
+        carbs: parsePositiveNumber(draft.carbs),
+        fat: parsePositiveNumber(draft.fat),
+        loggedAt: new Date().toISOString()
+      };
+
+      const nextMeals = [...dailyNutritionLog.meals.filter((meal) => meal.mealType !== mealType), entry].sort(
+        (a, b) => mealTypes.indexOf(a.mealType) - mealTypes.indexOf(b.mealType)
+      );
+      const nextLog: DailyNutritionLog = {
+        dateKey: dailyNutritionLog.dateKey,
+        meals: nextMeals
+      };
+      await saveDailyNutritionLog(currentUser.id, nextLog);
+      setDailyNutritionLog(nextLog);
+      setMealDrafts((prev) => ({
+        ...prev,
+        [mealType]: {
+          description: "",
+          calories: "",
+          protein: "",
+          carbs: "",
+          fat: ""
+        }
+      }));
+      if (!isSupabaseConfigured) {
+        setNutritionMessage(`${mealType} logged locally. Connect Supabase to enable sync.`);
+      } else {
+        const synced = await runBackgroundSync(currentUser.id, nextLog);
+        setNutritionMessage(
+          synced ? `${mealType} logged and synced.` : `${mealType} logged locally. Will sync when connection is available.`
+        );
+      }
+      setAiNutritionTips([]);
+    } finally {
+      setMealActionState((prev) => ({
+        ...prev,
+        [mealType]: { ...prev[mealType], isSaving: false }
+      }));
+    }
+  }
+
+  async function deleteMealLog(mealType: MealType) {
+    if (!currentUser?.id) {
+      setNutritionMessage("Sign in first to delete your meals.");
+      return;
+    }
+
+    setMealActionState((prev) => ({
+      ...prev,
+      [mealType]: { ...prev[mealType], isDeleting: true }
+    }));
+    try {
+      const nextMeals = dailyNutritionLog.meals.filter((meal) => meal.mealType !== mealType);
+      const nextLog: DailyNutritionLog = {
+        dateKey: dailyNutritionLog.dateKey,
+        meals: nextMeals
+      };
+      await saveDailyNutritionLog(currentUser.id, nextLog);
+      setDailyNutritionLog(nextLog);
+
+      if (!isSupabaseConfigured) {
+        setNutritionMessage(`${mealType} deleted locally. Connect Supabase to enable sync.`);
+        return;
+      }
+
+      await deleteNutritionMealRemote(currentUser.id, nextLog.dateKey, mealType);
       const synced = await runBackgroundSync(currentUser.id, nextLog);
       setNutritionMessage(
-        synced ? `${mealType} logged and synced.` : `${mealType} logged locally. Will sync when connection is available.`
+        synced ? `${mealType} deleted and synced.` : `${mealType} deleted locally. Will sync when connection is available.`
       );
+    } catch (error) {
+      console.warn("[Nutrition Delete] Could not delete meal remotely", error);
+      setNutritionMessage(`${mealType} deleted locally. Remote delete will retry on next sync.`);
+      setIsOfflineMode(true);
+    } finally {
+      setMealActionState((prev) => ({
+        ...prev,
+        [mealType]: { ...prev[mealType], isDeleting: false }
+      }));
     }
-    setAiNutritionTips([]);
   }
 
   async function askNutritionCoach() {
@@ -1474,7 +1751,8 @@ export default function App() {
         .slice(0, 4);
       setAiNutritionTips(tips.length > 0 ? tips : [reply.trim()]);
       setIsOfflineMode(false);
-    } catch {
+    } catch (error) {
+      console.warn("[Nutrition AI] Falling back to local coach tips", error);
       setAiNutritionTips([]);
       setNutritionMessage("Using local coach tips right now.");
       setIsOfflineMode(true);
@@ -1484,32 +1762,144 @@ export default function App() {
   }
 
   async function refreshCommunityState(userId: string) {
-    const state = await getCommunityState(userId);
-    setFriends(state.friends);
-    setCommunityPosts(state.posts);
-    setCommunityChallenges(state.challenges);
-    setChallengeProgress(state.challengeProgress);
+    try {
+      const [state, leaderboard] = await Promise.all([getCommunityState(userId), fetchWeeklyLeaderboard(userId)]);
+      setFriends(state.friends);
+      setIncomingFriendRequests(state.incomingFriendRequests);
+      setOutgoingFriendRequests(state.outgoingFriendRequests);
+      setCommunityPosts(state.posts);
+      setCommunityChallenges(state.challenges);
+      setChallengeProgress(state.challengeProgress);
+      setWeeklyLeaderboard(leaderboard);
+    } catch {
+      const state = await getCommunityState(userId);
+      setFriends(state.friends);
+      setIncomingFriendRequests(state.incomingFriendRequests);
+      setOutgoingFriendRequests(state.outgoingFriendRequests);
+      setCommunityPosts(state.posts);
+      setCommunityChallenges(state.challenges);
+      setChallengeProgress(state.challengeProgress);
+      setWeeklyLeaderboard([]);
+    }
   }
 
-  async function handleAddFriend() {
+  async function handleRefreshCommunity() {
     if (!currentUser?.id) {
-      setCommunityMessage("Sign in first to add friends.");
+      setCommunityMessage("Sign in first to refresh community feed.");
       return;
     }
-    const name = friendNameInput.trim();
-    const email = friendEmailInput.trim();
-    if (!name || !email.includes("@")) {
-      setCommunityMessage("Enter a valid friend name and email.");
+    setIsLoadingCommunity(true);
+    try {
+      await refreshCommunityState(currentUser.id);
+      setCommunityMessage("Community feed refreshed.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not refresh community feed.";
+      setCommunityMessage(message);
+    } finally {
+      setIsLoadingCommunity(false);
+    }
+  }
+
+  async function handleSearchFriendByEmail() {
+    if (!currentUser?.id) {
+      setCommunityMessage("Sign in first to search users.");
+      return;
+    }
+    const email = friendSearchEmailInput.trim().toLowerCase();
+    if (!email.includes("@")) {
+      setCommunityMessage("Enter a valid email to search.");
       return;
     }
     try {
-      await addFriend(currentUser.id, name, email);
-      await refreshCommunityState(currentUser.id);
-      setFriendNameInput("");
-      setFriendEmailInput("");
-      setCommunityMessage(`${name} added to your friends list.`);
+      const result = await searchCommunityUserByEmail(currentUser.id, email);
+      setFriendSearchResult(result);
+      if (!result) {
+        setCommunityMessage("No user found with that email.");
+        return;
+      }
+      if (friends.some((friend) => friend.email.toLowerCase() === result.email.toLowerCase())) {
+        setCommunityMessage(`${result.fullName} is already in your connected friends.`);
+        return;
+      }
+      setCommunityMessage(`Found ${result.fullName}. Send a request to connect.`);
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Could not add friend right now.";
+      const message = error instanceof Error ? error.message : "Could not search user right now.";
+      setCommunityMessage(message);
+    }
+  }
+
+  async function handleSendFriendRequest() {
+    if (!currentUser?.id) {
+      setCommunityMessage("Sign in first to send requests.");
+      return;
+    }
+    if (!friendSearchResult) {
+      setCommunityMessage("Search and select a real user first.");
+      return;
+    }
+    try {
+      await sendFriendRequest(
+        currentUser.id,
+        profile.fullName.trim() || "User",
+        currentUser.email || profile.email,
+        friendSearchResult
+      );
+      await refreshCommunityState(currentUser.id);
+      setFriendSearchEmailInput("");
+      setFriendSearchResult(null);
+      setCommunityMessage(`Friend request sent to ${friendSearchResult.fullName}.`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not send friend request right now.";
+      setCommunityMessage(message);
+    }
+  }
+
+  async function handleRespondToFriendRequest(requestId: string, action: "accept" | "reject") {
+    if (!currentUser?.id) {
+      setCommunityMessage("Sign in first to respond to requests.");
+      return;
+    }
+    try {
+      await respondToFriendRequest(currentUser.id, requestId, action);
+      await refreshCommunityState(currentUser.id);
+      setCommunityMessage(action === "accept" ? "Friend request accepted." : "Friend request rejected.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not update request right now.";
+      setCommunityMessage(message);
+    }
+  }
+
+  async function handleCancelOutgoingRequest(requestId: string) {
+    if (!currentUser?.id) {
+      setCommunityMessage("Sign in first to cancel requests.");
+      return;
+    }
+    try {
+      await cancelOutgoingFriendRequest(currentUser.id, requestId);
+      await refreshCommunityState(currentUser.id);
+      setCommunityMessage("Friend request cancelled.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not cancel request right now.";
+      setCommunityMessage(message);
+    }
+  }
+
+  async function handleRemoveFriend(friendEmail: string) {
+    if (!currentUser?.id) {
+      setCommunityMessage("Sign in first to remove friends.");
+      return;
+    }
+    const currentEmail = (currentUser.email || profile.email || "").trim().toLowerCase();
+    if (!currentEmail) {
+      setCommunityMessage("Your account email is missing. Please re-login and try again.");
+      return;
+    }
+    try {
+      await removeFriendConnection(currentUser.id, currentEmail, friendEmail);
+      await refreshCommunityState(currentUser.id);
+      setCommunityMessage("Friend removed successfully.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not remove friend right now.";
       setCommunityMessage(message);
     }
   }
@@ -1628,6 +2018,7 @@ export default function App() {
     ]);
     setDailyNutritionLog({ dateKey: todayDateKey(), meals: [] });
     setMealDrafts(emptyMealDrafts());
+    setMealActionState(defaultMealActionState());
     setNutritionMessage("");
     setAiNutritionTips([]);
     setIsLoadingNutrition(false);
@@ -1635,14 +2026,18 @@ export default function App() {
     setIsOfflineMode(false);
     setPendingSyncCount(0);
     setAiRefreshTick(0);
+    setRemoteBadgeState({});
     setFriends([]);
+    setIncomingFriendRequests([]);
+    setOutgoingFriendRequests([]);
+    setWeeklyLeaderboard([]);
     setCommunityPosts([]);
     setCommunityChallenges([]);
     setChallengeProgress([]);
     setIsLoadingCommunity(false);
     setCommunityMessage("");
-    setFriendNameInput("");
-    setFriendEmailInput("");
+    setFriendSearchEmailInput("");
+    setFriendSearchResult(null);
     setPostInput("");
     setCommentDrafts({});
     setIntegrationSettings(defaultIntegrationSettings());
@@ -1687,175 +2082,44 @@ export default function App() {
   return (
     <SafeAreaView style={styles.root}>
       <StatusBar barStyle={screen === "landing" || isDarkTheme ? "light-content" : "dark-content"} />
-
-      {screen === "landing" ? (
-        <View style={styles.landingRoot}>
-          <Animated.View
-            style={[
-              styles.landingOrbTop,
-              {
-                transform: [
-                  {
-                    translateY: landingOrbShift.interpolate({
-                      inputRange: [-1, 0, 1],
-                      outputRange: [18, 0, -18]
-                    })
-                  }
-                ]
-              }
-            ]}
-          />
-          <Animated.View
-            style={[
-              styles.landingOrbBottom,
-              {
-                transform: [
-                  {
-                    translateY: landingOrbShift.interpolate({
-                      inputRange: [-1, 0, 1],
-                      outputRange: [-18, 0, 18]
-                    })
-                  }
-                ]
-              }
-            ]}
-          />
-          <ScrollView contentContainerStyle={styles.landingScrollContent} showsVerticalScrollIndicator={false}>
-            <Animated.View
-              style={[
-                styles.landingContent,
-                {
-                  opacity: landingContentOpacity,
-                  transform: [{ translateY: landingContentTranslateY }]
-                }
-              ]}
-            >
-              <Animated.View style={[styles.landingBadge, { transform: [{ scale: landingBadgeScale }] }]}>
-                <Ionicons name="barbell-outline" size={24} color="#E2E8F0" />
-              </Animated.View>
-              <Text style={styles.landingKicker}>FITNEZ AI</Text>
-              <Text style={styles.landingTitle}>Train Smarter.</Text>
-              <Text style={styles.landingTitle}>Stay Consistent.</Text>
-              <Text style={styles.landingSubtitle}>
-                Your all-in-one training partner for gym and home. Get custom plans, real-time coaching, and clear
-                progress tracking that adapts as you improve.
-              </Text>
-              <Text style={styles.landingBodyCopy}>
-                Whether you have 20 minutes and dumbbells or a full gym session, Fitnez AI helps you decide what to do,
-                how hard to push, and when to recover.
-              </Text>
-
-              <View style={styles.landingStatRow}>
-                <View style={styles.landingStatPill}>
-                  <Text style={styles.landingStatValue}>7-Day</Text>
-                  <Text style={styles.landingStatLabel}>Personalized Plan</Text>
-                </View>
-                <View style={styles.landingStatPill}>
-                  <Text style={styles.landingStatValue}>Live</Text>
-                  <Text style={styles.landingStatLabel}>AI Coaching</Text>
-                </View>
-                <View style={styles.landingStatPill}>
-                  <Text style={styles.landingStatValue}>Auto</Text>
-                  <Text style={styles.landingStatLabel}>Progress Insights</Text>
-                </View>
-              </View>
-
-              <View style={styles.landingFeatureCard}>
-                <Text style={styles.landingSectionTitle}>What you get</Text>
-                <Text style={styles.landingFeatureText}>- AI workout generator with sets, reps, rest, and duration</Text>
-                <Text style={styles.landingFeatureText}>- Workout player with timer, instructions, and next-exercise flow</Text>
-                <Text style={styles.landingFeatureText}>
-                  - Logging for weight, reps, completed sets, and skipped exercises
-                </Text>
-                <Text style={styles.landingFeatureText}>- Progress dashboard for streaks, volume, charts, and PR trends</Text>
-              </View>
-
-              <View style={styles.landingFeatureCard}>
-                <Text style={styles.landingSectionTitle}>How it works</Text>
-                <Text style={styles.landingFeatureText}>1. Set your goal, level, location, and available equipment.</Text>
-                <Text style={styles.landingFeatureText}>2. Start your daily workout and log each completed set.</Text>
-                <Text style={styles.landingFeatureText}>3. Get adaptive recommendations and improve week after week.</Text>
-              </View>
-
-              <Animated.View style={{ transform: [{ scale: landingCtaScale }] }}>
-                <TouchableOpacity style={styles.landingPrimaryBtn} onPress={handleGetStarted}>
-                  <Text style={styles.landingPrimaryBtnText}>Get Started</Text>
-                </TouchableOpacity>
-              </Animated.View>
-              <Text style={styles.landingFootnote}>
-                Create your account, then complete onboarding in under 2 minutes.
-              </Text>
-            </Animated.View>
-          </ScrollView>
+      {integrationBannerMessage ? (
+        <View style={styles.topNotice}>
+          <Text style={styles.topNoticeText}>{integrationBannerMessage}</Text>
+          <TouchableOpacity onPress={() => setIntegrationBannerMessage("")} style={styles.topNoticeClose}>
+            <Ionicons name="close" size={16} color={isDarkTheme ? "#F8FAFC" : "#0F172A"} />
+          </TouchableOpacity>
         </View>
       ) : null}
 
+      {screen === "landing" ? (
+        <LandingScreen
+          styles={styles}
+          landingOrbShift={landingOrbShift}
+          landingContentOpacity={landingContentOpacity}
+          landingContentTranslateY={landingContentTranslateY}
+          landingBadgeScale={landingBadgeScale}
+          landingCtaScale={landingCtaScale}
+          handleGetStarted={handleGetStarted}
+        />
+      ) : null}
+
       {screen === "login" ? (
-        <ScrollView contentContainerStyle={styles.container}>
-          <Text style={styles.brand}>Fitnez AI</Text>
-          <Text style={styles.heading}>{authMode === "signin" ? "Welcome back" : "Create account"}</Text>
-          <Text style={styles.subheading}>
-            {authMode === "signin"
-              ? "Sign in to continue your personalized fitness plan."
-              : "Create your account to start onboarding."}
-          </Text>
-
-          <View style={styles.card}>
-            <Text style={styles.label}>Email</Text>
-            <TextInput
-              value={email}
-              onChangeText={setEmail}
-              keyboardType="email-address"
-              autoCapitalize="none"
-              style={styles.input}
-              placeholder="you@example.com"
-              placeholderTextColor={colors.muted}
-            />
-
-            <Text style={styles.label}>Password</Text>
-            <TextInput
-              value={password}
-              onChangeText={setPassword}
-              secureTextEntry
-              style={styles.input}
-              placeholder="Minimum 6 characters"
-              placeholderTextColor={colors.muted}
-            />
-
-            <TouchableOpacity
-              style={[styles.primaryBtn, (!canAuthSubmit || isSubmittingAuth) && styles.disabledBtn]}
-              disabled={!canAuthSubmit || isSubmittingAuth}
-              onPress={() => void handleAuthSubmit()}
-            >
-              <Text style={styles.primaryBtnText}>{isSubmittingAuth ? "Please wait..." : "Continue"}</Text>
-            </TouchableOpacity>
-            <Text style={styles.authDividerText}>or</Text>
-            <TouchableOpacity
-              style={[styles.oauthBtn, isSubmittingAuth && styles.disabledBtn]}
-              disabled={isSubmittingAuth}
-              onPress={() => void handleGoogleAuth()}
-            >
-              <View style={styles.oauthBtnContent}>
-                <Image source={require("./assets/google-official-g-logo.png")} style={styles.oauthGoogleIcon} />
-                <Text style={styles.oauthBtnText}>Continue with Google</Text>
-              </View>
-            </TouchableOpacity>
-
-            {authMessage ? <Text style={styles.errorText}>{authMessage}</Text> : null}
-
-            <TouchableOpacity
-              onPress={() => {
-                setAuthMessage("");
-                setAuthMode((prev) => (prev === "signin" ? "signup" : "signin"));
-              }}
-              style={styles.secondaryAction}
-            >
-              <Text style={styles.secondaryActionText}>
-                {authMode === "signin" ? "Need an account? Sign up" : "Already have an account? Sign in"}
-              </Text>
-            </TouchableOpacity>
-          </View>
-        </ScrollView>
+        <AuthScreen
+          styles={styles}
+          authMode={authMode}
+          email={email}
+          setEmail={setEmail}
+          password={password}
+          setPassword={setPassword}
+          colors={colors}
+          canAuthSubmit={canAuthSubmit}
+          isSubmittingAuth={isSubmittingAuth}
+          handleAuthSubmit={handleAuthSubmit}
+          handleGoogleAuth={handleGoogleAuth}
+          authMessage={authMessage}
+          setAuthMessage={setAuthMessage}
+          setAuthMode={setAuthMode}
+        />
       ) : null}
 
       {screen === "onboarding" ? (
@@ -2102,6 +2366,8 @@ export default function App() {
                 recommendationPalette={recommendationPalette}
                 recommendationIcon={recommendationIcon}
                 onGoWorkout={() => setActiveTab("Workout")}
+                badges={badges}
+                badgeHighlights={badgeHighlights}
               />
             ) : null}
 
@@ -2152,19 +2418,18 @@ export default function App() {
               <>
                 <View style={styles.card}>
                   <View style={styles.recommendationHeader}>
-                    <Text style={styles.sectionTitle}>Progress Snapshot</Text>
+                    <View style={styles.workoutSectionHeadingRow}>
+                      <View style={[styles.workoutSectionIconWrap, { backgroundColor: "#DBEAFE" }]}>
+                        <Ionicons name="speedometer-outline" size={16} color="#1D4ED8" />
+                      </View>
+                      <Text style={[styles.sectionTitle, { marginLeft: 10 }]}>Progress Snapshot</Text>
+                    </View>
                     <View style={styles.recommendationHeaderTag}>
                       <Text style={styles.recommendationHeaderTagText}>Live Metrics</Text>
                     </View>
                   </View>
                   <View style={styles.workoutInsightCard}>
-                    <View style={styles.workoutSectionHeadingRow}>
-                      <View style={[styles.workoutSectionIconWrap, { backgroundColor: "#DBEAFE" }]}>
-                        <Ionicons name="speedometer-outline" size={16} color="#1D4ED8" />
-                      </View>
-                      <Text style={[styles.workoutSectionHeading, styles.lightPanelHeadingText]}>Current Performance</Text>
-                    </View>
-                    <View style={styles.metricRow}>
+                    <View style={[styles.metricRow, { marginTop: 0 }]}>
                       <MetricPill
                         label="Workouts Completed"
                         value={`${progress.workoutsCompleted}`}
@@ -2295,12 +2560,23 @@ export default function App() {
                       </View>
                       <Text style={[styles.workoutSectionHeading, styles.lightPanelHeadingText]}>Motivation Badges</Text>
                     </View>
-                    {badges.map((badge) => (
+                    {badgeHighlights.map((badge) => (
                       <View key={badge.id} style={styles.progressBadgeRow}>
-                        <Text style={styles.progressBadgeTitle}>{badge.title}</Text>
+                        <View style={styles.progressBadgeTitleRow}>
+                          <Text style={styles.progressBadgeTitle}>{badge.title}</Text>
+                          {badge.unlockedAt &&
+                          Date.now() - new Date(badge.unlockedAt).getTime() <= 24 * 60 * 60 * 1000 ? (
+                            <View style={styles.badgeNewChip}>
+                              <Text style={styles.badgeNewChipText}>New</Text>
+                            </View>
+                          ) : null}
+                        </View>
                         <Text style={[styles.progressBadgeState, badge.unlocked && styles.progressBadgeStateUnlocked]}>
                           {badge.unlocked ? "Unlocked" : "In progress"} - {badge.progressText}
                         </Text>
+                        {badge.unlockedAt ? (
+                          <Text style={styles.helper}>Unlocked on {new Date(badge.unlockedAt).toLocaleDateString()}</Text>
+                        ) : null}
                       </View>
                     ))}
                   </View>
@@ -2348,9 +2624,11 @@ export default function App() {
                 isNutritionAIThinking={isNutritionAIThinking}
                 mealTypes={mealTypes}
                 mealDrafts={mealDrafts}
+                mealActionState={mealActionState}
                 updateMealDraft={updateMealDraft}
                 colors={colors}
                 saveMealLog={(mealType: MealType) => void saveMealLog(mealType)}
+                deleteMealLog={(mealType: MealType) => void deleteMealLog(mealType)}
                 nutritionTotals={nutritionTotals}
                 handleRefreshNutritionTips={() => void askNutritionCoach()}
                 dailyNutritionLog={dailyNutritionLog}
@@ -2370,12 +2648,17 @@ export default function App() {
                 colors={colors}
                 isAIThinking={isAIThinking}
                 sendChatMessage={sendChatMessage}
-                friendNameInput={friendNameInput}
-                setFriendNameInput={setFriendNameInput}
-                friendEmailInput={friendEmailInput}
-                setFriendEmailInput={setFriendEmailInput}
-                handleAddFriend={handleAddFriend}
+                friendSearchEmailInput={friendSearchEmailInput}
+                setFriendSearchEmailInput={setFriendSearchEmailInput}
+                friendSearchResult={friendSearchResult}
+                handleSearchFriendByEmail={handleSearchFriendByEmail}
+                handleSendFriendRequest={handleSendFriendRequest}
+                incomingFriendRequests={incomingFriendRequests}
+                outgoingFriendRequests={outgoingFriendRequests}
+                handleRespondToFriendRequest={handleRespondToFriendRequest}
+                handleCancelOutgoingRequest={handleCancelOutgoingRequest}
                 friends={friends}
+                handleRemoveFriend={handleRemoveFriend}
                 postInput={postInput}
                 setPostInput={setPostInput}
                 handleShareLatestWorkout={handleShareLatestWorkout}
@@ -2390,6 +2673,7 @@ export default function App() {
                 commentDrafts={commentDrafts}
                 setCommentDrafts={setCommentDrafts}
                 handleAddComment={handleAddComment}
+                handleRefreshCommunity={handleRefreshCommunity}
                 isLoadingCommunity={isLoadingCommunity}
                 communityMessage={communityMessage}
               />
@@ -2413,9 +2697,12 @@ export default function App() {
                 onOpenNutrition={() => setActiveTab("Nutrition")}
                 onOpenCommunity={() => setActiveTab("Community")}
                 onLogout={() => void handleLogout()}
+                badges={badges}
+                badgeHighlights={badgeHighlights}
                 integrationSettings={integrationSettings}
                 integrationMessage={integrationMessage}
                 isSyncingIntegrations={isSyncingIntegrations}
+                integrationAvailability={integrationAvailability}
                 onToggleSmartwatch={() => toggleIntegration("smartwatchConnected")}
                 onToggleGoogleFit={() => void handleToggleGoogleFitIntegration()}
                 onToggleAppleHealth={() => void handleToggleAppleHealthIntegration()}
@@ -2443,178 +2730,28 @@ export default function App() {
       ) : null}
 
       {screen === "workoutPlayer" && activePlan ? (
-        <ScrollView contentContainerStyle={styles.container}>
-          <Text style={styles.brand}>Workout Player</Text>
-          <Text style={styles.heading}>{activePlan.title}</Text>
-          <Text style={styles.subheading}>Log sets, reps, and weight. Rest timer runs after each logged set.</Text>
-          <Text style={styles.subheading}>Target duration: {activePlan.durationMinutes} minutes</Text>
-
-          <View style={styles.card}>
-            <Text style={styles.sectionTitle}>Warm-up</Text>
-            {activePlan.warmup.map((item) => (
-              <View key={item} style={styles.dailyWorkoutRow}>
-                <Text style={styles.dailyWorkoutName}>{item}</Text>
-              </View>
-            ))}
-
-            {restSecondsLeft > 0 ? <Text style={styles.warningText}>Rest timer: {restSecondsLeft}s</Text> : null}
-            {playerMessage ? <Text style={styles.helper}>{playerMessage}</Text> : null}
-          </View>
-          {(() => {
-            const exercise = activePlan.exercises[currentExerciseIndex];
-            if (!exercise) {
-              return null;
-            }
-            const logs = setLogs[exercise.exerciseId] ?? [];
-            const input = setInputs[exercise.exerciseId] ?? { reps: `${firstNumber(exercise.reps)}`, weightKg: "0" };
-            const isResting = restSecondsLeft > 0;
-            const isSetPlanCompleted = logs.length >= exercise.sets;
-            return (
-              <View key={exercise.exerciseId} style={styles.card}>
-                <Text style={styles.helper}>
-                  Exercise {currentExerciseIndex + 1} of {activePlan.exercises.length}
-                </Text>
-                <View style={styles.playerProgressTrack}>
-                  <View
-                    style={[
-                      styles.playerProgressFill,
-                      { width: `${((currentExerciseIndex + 1) / Math.max(activePlan.exercises.length, 1)) * 100}%` }
-                    ]}
-                  />
-                </View>
-                <Text style={styles.sectionTitle}>
-                  {exercise.name} ({exercise.muscle})
-                </Text>
-                <Text style={styles.helper}>
-                  {isTimeBasedTarget(exercise.reps)
-                    ? `Sets/Duration: ${exercise.sets} x ${exercise.reps} | Rest: ${exercise.restSeconds}s`
-                    : `Sets/Reps: ${exercise.sets} x ${exercise.reps} | Rest: ${exercise.restSeconds}s`}
-                </Text>
-                <Text style={styles.helper}>
-                  Completed sets: {logs.length}/{exercise.sets}
-                </Text>
-                <Pressable
-                  style={styles.exerciseMediaPreview}
-                  onPress={() => {
-                    const match = exerciseDatabase.find((item) => item.id === exercise.exerciseId);
-                    if (match) openExerciseMediaModal(match);
-                  }}
-                >
-                  {(() => {
-                    const match = exerciseDatabase.find((item) => item.id === exercise.exerciseId);
-                    if (!match) {
-                      return (
-                        <View style={styles.exerciseMediaFallback}>
-                          <Ionicons name="play-circle-outline" size={22} color="#0EA5E9" />
-                          <Text style={styles.exerciseMediaFallbackText}>Video / GIF preview</Text>
-                        </View>
-                      );
-                    }
-                    return (
-                      <View style={styles.exerciseMediaFallback}>
-                        <Ionicons name="play-circle-outline" size={22} color="#0EA5E9" />
-                        <Text style={styles.exerciseMediaFallbackText}>Tap to preview video</Text>
-                      </View>
-                    );
-                  })()}
-                </Pressable>
-                {skippedExercises[exercise.exerciseId] ? (
-                  <Text style={styles.warningText}>Marked as skipped</Text>
-                ) : null}
-                <View style={styles.coachTipsBox}>
-                  <Text style={styles.coachTipsTitle}>AI Coach Tips</Text>
-                  {exercise.instructions.slice(0, 3).map((step, idx) => (
-                    <Text key={`${exercise.exerciseId}_${idx}`} style={styles.coachTipText}>
-                      - {step}
-                    </Text>
-                  ))}
-                </View>
-
-                <View style={styles.inlineForm}>
-                  <View style={styles.inlineField}>
-                    <Text style={styles.label}>Weight (kg)</Text>
-                    <TextInput
-                      value={input.weightKg}
-                      keyboardType="decimal-pad"
-                      onChangeText={(value) =>
-                        setSetInputs((prev) => ({ ...prev, [exercise.exerciseId]: { ...input, weightKg: value } }))
-                      }
-                      style={styles.input}
-                    />
-                  </View>
-                  <View style={styles.inlineField}>
-                    <Text style={styles.label}>{isTimeBasedTarget(exercise.reps) ? "Duration (sec)" : "Reps"}</Text>
-                    <TextInput
-                      value={input.reps}
-                      keyboardType="number-pad"
-                      onChangeText={(value) =>
-                        setSetInputs((prev) => ({ ...prev, [exercise.exerciseId]: { ...input, reps: value } }))
-                      }
-                      style={styles.input}
-                    />
-                  </View>
-                </View>
-
-                <TouchableOpacity
-                  style={[styles.primaryBtn, (isResting || isSetPlanCompleted) && styles.disabledBtn]}
-                  disabled={isResting || isSetPlanCompleted}
-                  onPress={() => logSet(exercise)}
-                >
-                  <Text style={styles.primaryBtnText}>
-                    {isSetPlanCompleted ? "Sets Completed" : isResting ? `Rest ${restSecondsLeft}s` : `Log Set ${logs.length + 1}`}
-                  </Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.secondaryBtn} onPress={() => undoLastSet(exercise)}>
-                  <Text style={styles.secondaryBtnText}>Undo Last Set</Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.secondaryBtn} onPress={goToNextExercise}>
-                  <Text style={styles.secondaryBtnText}>Next Exercise</Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.secondaryBtn} onPress={skipCurrentExercise}>
-                  <Text style={styles.secondaryBtnText}>Skip Exercise</Text>
-                </TouchableOpacity>
-
-                {logs.map((set) => (
-                  <View key={`${exercise.exerciseId}_set_${set.setNumber}`} style={styles.dailyWorkoutRow}>
-                    <Text style={styles.dailyWorkoutName}>Set {set.setNumber}</Text>
-                    <Text style={styles.dailyWorkoutMeta}>
-                      {isTimeBasedTarget(exercise.reps)
-                        ? `${set.actualReps}s @ ${set.weightKg} kg`
-                        : `${set.actualReps} reps @ ${set.weightKg} kg`}
-                    </Text>
-                  </View>
-                ))}
-              </View>
-            );
-          })()}
-
-          <View style={styles.card}>
-            <Text style={styles.sectionTitle}>Cool-down</Text>
-            {activePlan.cooldown.map((item) => (
-              <View key={item} style={styles.dailyWorkoutRow}>
-                <Text style={styles.dailyWorkoutName}>{item}</Text>
-              </View>
-            ))}
-
-            {!isWorkoutReadyToFinish ? (
-              <Text style={styles.helper}>
-                Complete all required sets for every exercise to enable Finish & Save Workout.
-              </Text>
-            ) : null}
-            <TouchableOpacity
-              style={[styles.primaryBtn, !isWorkoutReadyToFinish && styles.disabledBtn]}
-              disabled={!isWorkoutReadyToFinish}
-              onPress={() => void finishWorkout()}
-            >
-              <Text style={styles.primaryBtnText}>
-                {isWorkoutReadyToFinish ? "Finish & Save Workout" : "Complete Required Sets First"}
-              </Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.secondaryBtn} onPress={() => setScreen("dashboard")}>
-              <Text style={styles.secondaryBtnText}>Back to Home</Text>
-            </TouchableOpacity>
-          </View>
-        </ScrollView>
+        <WorkoutPlayerScreen
+          styles={styles}
+          activePlan={activePlan}
+          restSecondsLeft={restSecondsLeft}
+          playerMessage={playerMessage}
+          currentExerciseIndex={currentExerciseIndex}
+          setLogs={setLogs}
+          setInputs={setInputs}
+          firstNumber={firstNumber}
+          isTimeBasedTarget={isTimeBasedTarget}
+          setSetInputs={setSetInputs}
+          skippedExercises={skippedExercises}
+          exerciseDatabase={exerciseDatabase}
+          openExerciseMediaModal={openExerciseMediaModal}
+          logSet={logSet}
+          undoLastSet={undoLastSet}
+          goToNextExercise={goToNextExercise}
+          skipCurrentExercise={skipCurrentExercise}
+          isWorkoutReadyToFinish={isWorkoutReadyToFinish}
+          finishWorkout={finishWorkout}
+          setScreen={setScreen}
+        />
       ) : null}
       <Modal visible={isMediaModalVisible && selectedExerciseMedia != null} transparent animationType="fade" onRequestClose={closeExerciseMediaModal}>
         <View style={styles.mediaModalBackdrop}>
@@ -2837,6 +2974,34 @@ function createStyles(colors: typeof LIGHT_COLORS, isDarkTheme: boolean) {
     marginTop: 4,
     color: "#92400E",
     fontSize: 12
+  },
+  topNotice: {
+    marginHorizontal: 14,
+    marginTop: 10,
+    marginBottom: 2,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: isDarkTheme ? "#334155" : "#93C5FD",
+    backgroundColor: isDarkTheme ? "#0F172A" : "#E0F2FE",
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    flexDirection: "row",
+    alignItems: "center"
+  },
+  topNoticeText: {
+    flex: 1,
+    fontSize: 12,
+    color: isDarkTheme ? "#E2E8F0" : "#0C4A6E",
+    fontWeight: "600"
+  },
+  topNoticeClose: {
+    marginLeft: 10,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: isDarkTheme ? "#1E293B" : "#BAE6FD"
   },
   card: {
     marginTop: 18,
@@ -3143,6 +3308,11 @@ function createStyles(colors: typeof LIGHT_COLORS, isDarkTheme: boolean) {
     fontWeight: "700",
     color: "#4C1D95"
   },
+  progressBadgeTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between"
+  },
   progressBadgeState: {
     marginTop: 4,
     fontSize: 12,
@@ -3151,6 +3321,77 @@ function createStyles(colors: typeof LIGHT_COLORS, isDarkTheme: boolean) {
   progressBadgeStateUnlocked: {
     color: "#15803D",
     fontWeight: "700"
+  },
+  badgeNewChip: {
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderWidth: 1,
+    borderColor: "#A78BFA",
+    backgroundColor: isDarkTheme ? "#312E81" : "#EEF2FF",
+    shadowColor: "#8B5CF6",
+    shadowOpacity: isDarkTheme ? 0.45 : 0.3,
+    shadowRadius: 6,
+    shadowOffset: { width: 0, height: 0 },
+    elevation: 2
+  },
+  badgeNewChipText: {
+    fontSize: 10,
+    fontWeight: "800",
+    color: isDarkTheme ? "#DDD6FE" : "#5B21B6"
+  },
+  profileBadgePreviewGrid: {
+    marginTop: 10,
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8
+  },
+  profileBadgeTile: {
+    width: "48%",
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: isDarkTheme ? "#4C1D95" : "#DDD6FE",
+    backgroundColor: isDarkTheme ? "#1E1B4B" : "#F5F3FF",
+    padding: 10
+  },
+  profileBadgeIconWrap: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: isDarkTheme ? "#312E81" : "#EDE9FE"
+  },
+  profileBadgeTitle: {
+    marginTop: 8,
+    fontSize: 12,
+    fontWeight: "800",
+    color: isDarkTheme ? "#EDE9FE" : "#4C1D95"
+  },
+  profileBadgeMeta: {
+    marginTop: 2,
+    fontSize: 11,
+    color: isDarkTheme ? "#C4B5FD" : "#6D28D9"
+  },
+  badgeModalBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(2,6,23,0.72)",
+    justifyContent: "center",
+    padding: 20
+  },
+  badgeModalCard: {
+    maxHeight: "80%",
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: isDarkTheme ? "#334155" : "#C4B5FD",
+    backgroundColor: isDarkTheme ? "#0F172A" : "#FFFFFF",
+    padding: 14
+  },
+  badgeModalHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 10
   },
   communityRankRow: {
     marginTop: 8,
@@ -3358,6 +3599,155 @@ function createStyles(colors: typeof LIGHT_COLORS, isDarkTheme: boolean) {
     borderColor: colors.border,
     borderRadius: 10,
     backgroundColor: isDarkTheme ? "#0F172A" : "#FAFAFA"
+  },
+  feedEmptyCard: {
+    marginTop: 10,
+    borderWidth: 1,
+    borderColor: "#DDD6FE",
+    backgroundColor: "#F5F3FF",
+    borderRadius: 12,
+    padding: 14,
+    alignItems: "center"
+  },
+  feedEmptyTitle: {
+    marginTop: 8,
+    fontSize: 14,
+    fontWeight: "800",
+    color: "#5B21B6"
+  },
+  feedEmptyText: {
+    marginTop: 4,
+    fontSize: 12,
+    textAlign: "center",
+    color: "#6D28D9"
+  },
+  feedPostCard: {
+    marginTop: 10,
+    borderWidth: 1,
+    borderColor: isDarkTheme ? "#334155" : "#DDD6FE",
+    backgroundColor: isDarkTheme ? "#111827" : "#FFFFFF",
+    borderRadius: 14,
+    padding: 12
+  },
+  feedPostHeader: {
+    flexDirection: "row",
+    alignItems: "center"
+  },
+  feedAvatar: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: isDarkTheme ? "#312E81" : "#EDE9FE",
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  feedAvatarText: {
+    fontSize: 12,
+    fontWeight: "800",
+    color: isDarkTheme ? "#C4B5FD" : "#5B21B6"
+  },
+  feedHeaderCopy: {
+    flex: 1,
+    marginLeft: 10
+  },
+  feedAuthorName: {
+    fontSize: 13,
+    fontWeight: "800",
+    color: colors.text
+  },
+  feedTimeText: {
+    marginTop: 2,
+    fontSize: 11,
+    color: colors.muted
+  },
+  feedWorkoutBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: "#93C5FD",
+    backgroundColor: "#EFF6FF",
+    paddingHorizontal: 8,
+    paddingVertical: 4
+  },
+  feedWorkoutBadgeText: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: "#1D4ED8"
+  },
+  feedBodyText: {
+    marginTop: 10,
+    fontSize: 13,
+    lineHeight: 19,
+    color: colors.text
+  },
+  feedStatsRow: {
+    marginTop: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between"
+  },
+  feedStatsGroup: {
+    flexDirection: "row",
+    gap: 8
+  },
+  feedActionRow: {
+    marginTop: 10,
+    flexDirection: "row",
+    justifyContent: "flex-start"
+  },
+  feedIconBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: isDarkTheme ? "#334155" : "#DDD6FE",
+    backgroundColor: isDarkTheme ? "#0F172A" : "#F8FAFC",
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  feedLikeIconBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    backgroundColor: "transparent",
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  feedStatChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: isDarkTheme ? "#334155" : "#E2E8F0",
+    backgroundColor: isDarkTheme ? "#0F172A" : "#F8FAFC",
+    paddingHorizontal: 8,
+    paddingVertical: 4
+  },
+  feedStatText: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: isDarkTheme ? "#CBD5E1" : "#334155"
+  },
+  feedCommentRow: {
+    marginTop: 8,
+    borderWidth: 1,
+    borderColor: isDarkTheme ? "#334155" : "#E2E8F0",
+    backgroundColor: isDarkTheme ? "#0F172A" : "#F8FAFC",
+    borderRadius: 8,
+    padding: 8
+  },
+  feedCommentAuthor: {
+    fontSize: 12,
+    fontWeight: "800",
+    color: colors.text
+  },
+  feedCommentText: {
+    marginTop: 3,
+    fontSize: 12,
+    color: colors.muted
   },
   exerciseCard: {
     marginTop: 8,

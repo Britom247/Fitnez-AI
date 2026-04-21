@@ -3,7 +3,9 @@ import {
   CommunityChallengeProgress,
   CommunityComment,
   CommunityFriend,
+  CommunityFriendRequest,
   CommunityPost,
+  CommunityUserSearchResult,
   LeaderboardEntry,
   WorkoutSession
 } from "./types";
@@ -11,6 +13,8 @@ import { supabase } from "./supabase";
 
 export interface CommunityState {
   friends: CommunityFriend[];
+  incomingFriendRequests: CommunityFriendRequest[];
+  outgoingFriendRequests: CommunityFriendRequest[];
   posts: CommunityPost[];
   challenges: CommunityChallenge[];
   challengeProgress: CommunityChallengeProgress[];
@@ -41,6 +45,25 @@ type DbFriend = {
   friend_email: string;
   added_at: string;
   weekly_workouts: number;
+};
+
+type DbFriendRequest = {
+  id: string;
+  requester_id: string;
+  requester_name: string;
+  requester_email: string;
+  recipient_id: string;
+  recipient_name: string;
+  recipient_email: string;
+  status: "pending" | "accepted" | "rejected";
+  created_at: string;
+  responded_at: string | null;
+};
+
+type DbUserSearchResult = {
+  user_id: string;
+  full_name: string;
+  email: string;
 };
 
 type DbPost = {
@@ -83,6 +106,12 @@ type DbChallengeProgress = {
   updated_at: string;
 };
 
+type DbLeaderboardRow = {
+  user_id: string;
+  user_name: string;
+  workouts_this_week: number;
+};
+
 async function ensureDefaultChallenges(): Promise<void> {
   const payload = defaultChallenges.map((challenge) => ({
     id: challenge.id,
@@ -106,6 +135,21 @@ function mapFriend(row: DbFriend): CommunityFriend {
   };
 }
 
+function mapFriendRequest(row: DbFriendRequest): CommunityFriendRequest {
+  return {
+    id: row.id,
+    requesterId: row.requester_id,
+    requesterName: row.requester_name,
+    requesterEmail: row.requester_email,
+    recipientId: row.recipient_id,
+    recipientName: row.recipient_name,
+    recipientEmail: row.recipient_email,
+    status: row.status,
+    createdAt: row.created_at,
+    respondedAt: row.responded_at ?? undefined
+  };
+}
+
 function mapPost(row: DbPost, likesByPost: Map<string, string[]>, commentsByPost: Map<string, CommunityComment[]>): CommunityPost {
   return {
     id: row.id,
@@ -122,12 +166,17 @@ function mapPost(row: DbPost, likesByPost: Map<string, string[]>, commentsByPost
 export async function getCommunityState(userId: string): Promise<CommunityState> {
   await ensureDefaultChallenges();
 
-  const [{ data: friendsData }, { data: postsData }, { data: challengesData }, { data: challengeProgressData }] = await Promise.all([
+  const [{ data: friendsData }, { data: requestsData }, { data: postsData }, { data: challengesData }, { data: challengeProgressData }] = await Promise.all([
     supabase
       .from("community_friends")
       .select("id,friend_name,friend_email,added_at,weekly_workouts")
       .eq("user_id", userId)
       .order("added_at", { ascending: false }),
+    supabase
+      .from("community_friend_requests")
+      .select("id,requester_id,requester_name,requester_email,recipient_id,recipient_name,recipient_email,status,created_at,responded_at")
+      .or(`requester_id.eq.${userId},recipient_id.eq.${userId}`)
+      .order("created_at", { ascending: false }),
     supabase
       .from("community_posts")
       .select("id,actor_id,actor_name,text,workout_session_id,created_at")
@@ -173,8 +222,13 @@ export async function getCommunityState(userId: string): Promise<CommunityState>
     }
   }
 
+  const mappedRequests = ((requestsData as DbFriendRequest[] | null) ?? []).map(mapFriendRequest);
+  const pendingRequests = mappedRequests.filter((request) => request.status === "pending");
+
   return {
     friends: ((friendsData as DbFriend[] | null) ?? []).map(mapFriend),
+    incomingFriendRequests: pendingRequests.filter((request) => request.recipientId === userId),
+    outgoingFriendRequests: pendingRequests.filter((request) => request.requesterId === userId),
     posts: posts.map((post) => mapPost(post, likesByPost, commentsByPost)),
     challenges: ((challengesData as DbChallenge[] | null) ?? []).map((row) => ({
       id: row.id,
@@ -194,32 +248,211 @@ export async function getCommunityState(userId: string): Promise<CommunityState>
   };
 }
 
-export async function addFriend(userId: string, name: string, email: string): Promise<CommunityFriend> {
-  const friendPayload = {
-    user_id: userId,
-    friend_name: name.trim(),
-    friend_email: email.trim().toLowerCase(),
-    weekly_workouts: 0
+export async function searchCommunityUserByEmail(
+  currentUserId: string,
+  email: string
+): Promise<CommunityUserSearchResult | null> {
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!normalizedEmail || !normalizedEmail.includes("@")) {
+    throw new Error("Enter a valid email address.");
+  }
+
+  const { data, error } = await supabase.rpc("search_app_user_by_email", {
+    search_email: normalizedEmail
+  });
+
+  if (error) {
+    throw new Error(error.message || "Could not search for user.");
+  }
+
+  const row = ((data as DbUserSearchResult[] | null) ?? []).find((candidate) => candidate.user_id !== currentUserId);
+  if (!row) {
+    return null;
+  }
+
+  return {
+    userId: row.user_id,
+    fullName: row.full_name,
+    email: row.email
   };
+}
 
-  const { data, error } = await supabase
-    .from("community_friends")
-    .upsert(friendPayload, { onConflict: "user_id,friend_email" })
-    .select("id,friend_name,friend_email,added_at,weekly_workouts")
-    .single();
+export async function sendFriendRequest(
+  requesterId: string,
+  requesterName: string,
+  requesterEmail: string,
+  recipient: CommunityUserSearchResult
+): Promise<void> {
+  if (requesterId === recipient.userId) {
+    throw new Error("You cannot send a friend request to yourself.");
+  }
 
-  if (error || !data) {
-    throw new Error(error?.message || "Could not add friend.");
+  const normalizedRequesterEmail = requesterEmail.trim().toLowerCase();
+  const normalizedRecipientEmail = recipient.email.trim().toLowerCase();
+
+  const [{ data: existingFriend }, { data: existingRequest }] = await Promise.all([
+    supabase
+      .from("community_friends")
+      .select("id")
+      .eq("user_id", requesterId)
+      .eq("friend_email", normalizedRecipientEmail)
+      .maybeSingle(),
+    supabase
+      .from("community_friend_requests")
+      .select("id,status,requester_id,recipient_id")
+      .or(
+        `and(requester_id.eq.${requesterId},recipient_id.eq.${recipient.userId}),and(requester_id.eq.${recipient.userId},recipient_id.eq.${requesterId})`
+      )
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle()
+  ]);
+
+  if (existingFriend?.id) {
+    throw new Error("You are already connected with this user.");
+  }
+
+  if (existingRequest?.id && existingRequest.status === "pending") {
+    throw new Error("A pending friend request already exists between both users.");
+  }
+
+  const { error } = await supabase.from("community_friend_requests").upsert(
+    {
+      requester_id: requesterId,
+      requester_name: requesterName.trim() || "User",
+      requester_email: normalizedRequesterEmail,
+      recipient_id: recipient.userId,
+      recipient_name: recipient.fullName.trim() || "User",
+      recipient_email: normalizedRecipientEmail,
+      status: "pending",
+      responded_at: null
+    },
+    { onConflict: "requester_id,recipient_id" }
+  );
+
+  if (error) {
+    throw new Error(error.message || "Could not send friend request.");
+  }
+}
+
+export async function respondToFriendRequest(
+  currentUserId: string,
+  requestId: string,
+  action: "accept" | "reject"
+): Promise<void> {
+  const { data: requestRow, error: requestError } = await supabase
+    .from("community_friend_requests")
+    .select("id,requester_id,requester_name,requester_email,recipient_id,recipient_name,recipient_email,status")
+    .eq("id", requestId)
+    .maybeSingle();
+
+  if (requestError || !requestRow) {
+    throw new Error(requestError?.message || "Friend request not found.");
+  }
+  if (requestRow.recipient_id !== currentUserId) {
+    throw new Error("Only the request recipient can respond.");
+  }
+  if (requestRow.status !== "pending") {
+    throw new Error("This friend request has already been handled.");
+  }
+
+  const status = action === "accept" ? "accepted" : "rejected";
+  const { error: updateError } = await supabase
+    .from("community_friend_requests")
+    .update({
+      status,
+      responded_at: new Date().toISOString()
+    })
+    .eq("id", requestId)
+    .eq("recipient_id", currentUserId);
+
+  if (updateError) {
+    throw new Error(updateError.message || "Could not update friend request.");
+  }
+
+  if (action === "reject") {
+    return;
+  }
+
+  const requesterName = requestRow.requester_name.trim() || "User";
+  const recipientName = requestRow.recipient_name.trim() || "User";
+  const requesterEmail = requestRow.requester_email.trim().toLowerCase();
+  const recipientEmail = requestRow.recipient_email.trim().toLowerCase();
+
+  const { error: friendshipError } = await supabase.from("community_friends").upsert(
+    [
+      {
+        user_id: requestRow.requester_id,
+        friend_name: recipientName,
+        friend_email: recipientEmail,
+        weekly_workouts: 0
+      },
+      {
+        user_id: requestRow.recipient_id,
+        friend_name: requesterName,
+        friend_email: requesterEmail,
+        weekly_workouts: 0
+      }
+    ],
+    { onConflict: "user_id,friend_email" }
+  );
+
+  if (friendshipError) {
+    throw new Error(friendshipError.message || "Friend request accepted, but could not finalize friendship.");
   }
 
   await supabase.from("community_posts").insert({
-    user_id: userId,
-    actor_id: data.id,
-    actor_name: data.friend_name,
-    text: `${data.friend_name} joined your Fitnez circle.`
+    user_id: requestRow.recipient_id,
+    actor_id: requestRow.requester_id,
+    actor_name: requesterName,
+    text: `${requesterName} and ${recipientName} are now connected in Fitnez.`
   });
+}
 
-  return mapFriend(data as DbFriend);
+export async function cancelOutgoingFriendRequest(currentUserId: string, requestId: string): Promise<void> {
+  const { error } = await supabase
+    .from("community_friend_requests")
+    .delete()
+    .eq("id", requestId)
+    .eq("requester_id", currentUserId)
+    .eq("status", "pending");
+
+  if (error) {
+    throw new Error(error.message || "Could not cancel friend request.");
+  }
+}
+
+export async function removeFriendConnection(
+  currentUserId: string,
+  currentUserEmail: string,
+  friendEmail: string
+): Promise<void> {
+  const normalizedCurrentEmail = currentUserEmail.trim().toLowerCase();
+  const normalizedFriendEmail = friendEmail.trim().toLowerCase();
+
+  const { error: ownDeleteError } = await supabase
+    .from("community_friends")
+    .delete()
+    .eq("user_id", currentUserId)
+    .eq("friend_email", normalizedFriendEmail);
+
+  if (ownDeleteError) {
+    throw new Error(ownDeleteError.message || "Could not remove friend.");
+  }
+
+  const { data: counterpartUser } = await supabase.rpc("search_app_user_by_email", {
+    search_email: normalizedFriendEmail
+  });
+  const counterpartId = ((counterpartUser as DbUserSearchResult[] | null) ?? [])[0]?.user_id;
+  if (!counterpartId) {
+    return;
+  }
+
+  await supabase
+    .from("community_friends")
+    .delete()
+    .eq("user_id", counterpartId)
+    .eq("friend_email", normalizedCurrentEmail);
 }
 
 export async function shareWorkoutPost(
@@ -345,14 +578,63 @@ export async function incrementChallengeProgress(
   userName: string,
   challengeId: string
 ): Promise<void> {
-  const { data: existing } = await supabase
+  const { data: challenge, error: challengeError } = await supabase
+    .from("community_challenges")
+    .select("id,title,target_workouts,starts_on,ends_on")
+    .eq("id", challengeId)
+    .maybeSingle();
+
+  if (challengeError || !challenge) {
+    throw new Error(challengeError?.message || "Challenge not found.");
+  }
+
+  const now = new Date();
+  const startsOn = new Date(challenge.starts_on);
+  const endsOn = new Date(challenge.ends_on);
+  if (now < startsOn || now > endsOn) {
+    throw new Error("This challenge is not active right now.");
+  }
+
+  const { data: existingProgress } = await supabase
     .from("community_challenge_progress")
     .select("id,completed_workouts")
     .eq("challenge_id", challengeId)
     .eq("user_id", userId)
     .maybeSingle();
 
-  if (!existing) {
+  if ((existingProgress?.completed_workouts ?? 0) >= challenge.target_workouts) {
+    throw new Error("Challenge already completed. Great work.");
+  }
+
+  const todayStartIso = new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
+  const { data: todayWorkout } = await supabase
+    .from("workout_sessions")
+    .select("session_id,completed_at")
+    .eq("user_id", userId)
+    .gte("completed_at", `${todayStartIso}T00:00:00.000Z`)
+    .order("completed_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (!todayWorkout) {
+    throw new Error("Complete at least one workout today before logging challenge progress.");
+  }
+
+  const { error: logError } = await supabase.from("community_challenge_logs").insert({
+    challenge_id: challengeId,
+    user_id: userId,
+    user_name: userName,
+    date_key: todayStartIso,
+    workout_session_id: todayWorkout.session_id
+  });
+  if (logError) {
+    if ((logError as { code?: string }).code === "23505") {
+      throw new Error("You've already logged this challenge today.");
+    }
+    throw new Error(logError.message || "Could not log challenge workout.");
+  }
+
+  if (!existingProgress) {
     const { error } = await supabase.from("community_challenge_progress").insert({
       challenge_id: challengeId,
       user_id: userId,
@@ -362,20 +644,44 @@ export async function incrementChallengeProgress(
     if (error) {
       throw new Error(error.message || "Could not update challenge progress.");
     }
-    return;
+  } else {
+    const { error } = await supabase
+      .from("community_challenge_progress")
+      .update({
+        completed_workouts: (existingProgress.completed_workouts ?? 0) + 1,
+        user_name: userName,
+        updated_at: new Date().toISOString()
+      })
+      .eq("id", existingProgress.id);
+    if (error) {
+      throw new Error(error.message || "Could not update challenge progress.");
+    }
   }
 
-  const { error } = await supabase
-    .from("community_challenge_progress")
-    .update({
-      completed_workouts: (existing.completed_workouts ?? 0) + 1,
-      user_name: userName,
-      updated_at: new Date().toISOString()
-    })
-    .eq("id", existing.id);
-  if (error) {
-    throw new Error(error.message || "Could not update challenge progress.");
+  const nextCompleted = Math.min((existingProgress?.completed_workouts ?? 0) + 1, challenge.target_workouts);
+  if (nextCompleted >= challenge.target_workouts) {
+    await supabase.from("community_posts").insert({
+      user_id: userId,
+      actor_id: userId,
+      actor_name: userName,
+      text: `${userName} completed "${challenge.title}" challenge.`
+    });
   }
+}
+
+export async function fetchWeeklyLeaderboard(userId: string): Promise<LeaderboardEntry[]> {
+  const { data, error } = await supabase.rpc("get_weekly_leaderboard_for_user", {
+    target_user_id: userId
+  });
+  if (error) {
+    throw new Error(error.message || "Could not load leaderboard.");
+  }
+  const rows = (data as DbLeaderboardRow[] | null) ?? [];
+  return rows.map((row) => ({
+    userId: row.user_id,
+    userName: row.user_name,
+    workoutsThisWeek: row.workouts_this_week ?? 0
+  }));
 }
 
 export function buildLeaderboard(

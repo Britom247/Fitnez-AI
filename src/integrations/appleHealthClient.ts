@@ -21,6 +21,7 @@ function getHealthKitModule(): AppleHealthKitLike | null {
   }
 }
 
+
 export async function requestHealthKitPermissions(): Promise<boolean> {
   if (Platform.OS !== "ios") {
     return false;

@@ -2,6 +2,7 @@ import React from "react";
 import { Text, TouchableOpacity, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { MetricPill } from "../ui";
+import { Badge } from "../../smartCoach";
 
 type HomeTabProps = {
   styles: any;
@@ -17,6 +18,8 @@ type HomeTabProps = {
   recommendationPalette: ReadonlyArray<{ bg: string; border: string; iconBg: string; iconColor: string }>;
   recommendationIcon: (title: string) => keyof typeof Ionicons.glyphMap;
   onGoWorkout: () => void;
+  badges: Badge[];
+  badgeHighlights: Badge[];
 };
 
 export function HomeTab({
@@ -28,8 +31,14 @@ export function HomeTab({
   recommendations,
   recommendationPalette,
   recommendationIcon,
-  onGoWorkout
+  onGoWorkout,
+  badges,
+  badgeHighlights
 }: HomeTabProps) {
+  const unlockedCount = badges.filter((badge) => badge.unlocked).length;
+  const isBadgeNew = (unlockedAt?: string) =>
+    Boolean(unlockedAt && Date.now() - new Date(unlockedAt).getTime() <= 24 * 60 * 60 * 1000);
+
   return (
     <>
       <View style={styles.card}>
@@ -62,6 +71,37 @@ export function HomeTab({
         <TouchableOpacity style={styles.primaryBtn} onPress={onGoWorkout}>
           <Text style={styles.primaryBtnText}>Go To Workout Tab</Text>
         </TouchableOpacity>
+      </View>
+
+      <View style={styles.card}>
+        <View style={styles.recommendationHeader}>
+          <Text style={styles.sectionTitle}>My Badges</Text>
+          <View style={styles.recommendationHeaderTag}>
+            <Text style={styles.recommendationHeaderTagText}>
+              {unlockedCount}/{badges.length} unlocked
+            </Text>
+          </View>
+        </View>
+        {badgeHighlights.length === 0 ? (
+          <Text style={styles.helper}>No unlocked badges yet. Keep showing up.</Text>
+        ) : (
+          badgeHighlights.map((badge) => (
+            <View key={badge.id} style={styles.progressBadgeRow}>
+              <View style={styles.progressBadgeTitleRow}>
+                <Text style={styles.progressBadgeTitle}>{badge.title}</Text>
+                {isBadgeNew(badge.unlockedAt) ? (
+                  <View style={styles.badgeNewChip}>
+                    <Text style={styles.badgeNewChipText}>New</Text>
+                  </View>
+                ) : null}
+              </View>
+              <Text style={[styles.progressBadgeState, badge.unlocked && styles.progressBadgeStateUnlocked]}>
+                {badge.unlocked ? "Unlocked" : "In progress"} - {badge.progressText}
+              </Text>
+              {badge.unlockedAt ? <Text style={styles.helper}>Unlocked on {new Date(badge.unlockedAt).toLocaleDateString()}</Text> : null}
+            </View>
+          ))
+        )}
       </View>
 
       <View style={styles.card}>

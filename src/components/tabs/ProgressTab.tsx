@@ -15,19 +15,18 @@ export function ProgressTab({ styles, progress, workoutHistoryLength, maxWeeklyV
     <>
       <View style={styles.card}>
         <View style={styles.recommendationHeader}>
-          <Text style={styles.sectionTitle}>Progress Snapshot</Text>
+          <View style={styles.workoutSectionHeadingRow}>
+            <View style={[styles.workoutSectionIconWrap, { backgroundColor: "#DBEAFE" }]}>
+              <Ionicons name="speedometer-outline" size={16} color="#1D4ED8" />
+            </View>
+            <Text style={styles.sectionTitle}>Progress Snapshot</Text>
+          </View>
           <View style={styles.recommendationHeaderTag}>
             <Text style={styles.recommendationHeaderTagText}>Live Metrics</Text>
           </View>
         </View>
         <View style={styles.workoutInsightCard}>
-          <View style={styles.workoutSectionHeadingRow}>
-            <View style={[styles.workoutSectionIconWrap, { backgroundColor: "#DBEAFE" }]}>
-              <Ionicons name="speedometer-outline" size={16} color="#1D4ED8" />
-            </View>
-            <Text style={[styles.workoutSectionHeading, styles.lightPanelHeadingText]}>Current Performance</Text>
-          </View>
-          <View style={styles.metricRow}>
+          <View style={[styles.metricRow, { marginTop: 0 }]}>
             <MetricPill label="Workouts Completed" value={`${progress.workoutsCompleted}`} containerStyle={styles.metricPill} labelStyle={styles.metricLabel} valueStyle={styles.metricValue} />
             <MetricPill label="Streak" value={`${progress.currentStreak} days`} containerStyle={styles.metricPill} labelStyle={styles.metricLabel} valueStyle={styles.metricValue} />
             <MetricPill label="Total Volume" value={`${Math.round(progress.totalVolumeAllTime)} kg`} containerStyle={styles.metricPill} labelStyle={styles.metricLabel} valueStyle={styles.metricValue} />

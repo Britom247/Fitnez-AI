@@ -20,6 +20,7 @@ function getGoogleFitModule(): GoogleFitLike | null {
   }
 }
 
+
 export async function connectGoogleFit(): Promise<{ success: boolean; error?: string }> {
   if (Platform.OS !== "android") {
     return { success: false, error: "Google Fit is available on Android only." };
